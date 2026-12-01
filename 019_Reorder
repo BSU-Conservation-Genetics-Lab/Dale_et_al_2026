@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+Put LRR sequences back into the correct (5'->3', CDS) order.
+
+Usage:
+    python3 reorder_lrr.py CDS.fa LRR.fa OUT_PREFIX
+
+The LRR records are NOT regenerated from the CDS: each LRR record is cut into the
+same pieces the original extraction used and the pieces are re-joined in CDS order,
+so every base (and every allele) in the original LRR file is kept.
+
+How the pieces are found:
+  1. Pick an LRR record and a CDS record that share the exact same bases and split the
+     LRR into the fewest stretches that each occur exactly in that CDS. Each stretch is
+     one original extraction piece; its CDS start position says where it belongs.
+  2. Sort the pieces by CDS position. That order is applied to every LRR record of the
+     gene (all records were made with the same pieces).
+
+Checks written to OUT_PREFIX_report.txt:
+  - every record has the expected length,
+  - the reordered LRR has no in-frame stop codons,
+  - for each bird, how its two LRRs compare with its two CDS haplotypes:
+      OK                same sequences, same hap1/hap2 labels
+      LABEL SWAP        same sequences, hap1/hap2 labels exchanged
+      PHASE DIFFERENCE  same genotype at every site, alleles paired into haplotypes differently
+      GENOTYPE MISMATCH a site where the bird's alleles differ between the two files
+
+Outputs:
+  OUT_PREFIX_LRR_ordered.fa   same headers, same record order, corrected sequences
+  OUT_PREFIX_report.txt       per-record checks and the piece layout
+"""
+import sys, re
+from functools import lru_cache
+from itertools import product
+
+B = 'TCAG'
+AA = 'FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG'
+CODE = {a + b + c: AA[i] for i, (a, b, c) in enumerate(product(B, B, B))}
+
+
+def read_fasta(path):
+    recs, name = {}, None
+    for line in open(path):
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith('>'):
+            name = line[1:].split()[0]
+            recs[name] = []
+        else:
+            recs[name].append(line)
+    return {k: ''.join(v).upper().replace('-', '') for k, v in recs.items()}
+
+
+def translate(s):
+    return ''.join(CODE.get(s[i:i + 3], 'X') for i in range(0, len(s) - 2, 3))
+
+
+def key(name, suffix):
+    """F.rusticolus_CRR2235260_TLR1A_hap1_LRR -> CRR2235260_hap1 (bird + haplotype)."""
+    parts = name.split('_')
+    bird = parts[1] if len(parts) > 1 else name
+    hap = next((p for p in parts if re.fullmatch(r'hap\d+', p)), '?')
+    return f'{bird}_{hap}'
+
+
+def split_into_pieces(lrr, cds, slack=6):
+    """
+    Split `lrr` into exact stretches of `cds`. Returns ((lrr_start, length, cds_start), ...).
+
+    Where two pieces meet, a few bases often fit either piece, so the split point is
+    ambiguous. Among the splits with the fewest pieces, prefer the one where the most
+    pieces start on a codon boundary and are whole codons long, and where pieces do
+    not overlap in the CDS. Only split points within `slack` bases of the longest
+    possible match are considered, which is where the ambiguity lies.
+    """
+    n = len(lrr)
+    sys.setrecursionlimit(max(10000, 4 * n))
+
+    def occurrences(s):
+        out, j = [], cds.find(s)
+        while j != -1:
+            out.append(j)
+            j = cds.find(s, j + 1)
+        return out
+
+    def longest_match(i):
+        lo, hi = 0, n - i               # binary search on match length
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if cds.find(lrr[i:i + mid]) != -1:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    @lru_cache(None)
+    def best(i):
+        """Returns (cost, pieces); cost = (n_pieces, n_out_of_frame)."""
+        if i == n:
+            return (0, 0), ()
+        Lmax = longest_match(i)
+        if Lmax == 0:
+            return None
+        result = None
+        for L in range(Lmax, max(0, Lmax - slack), -1):
+            sub = lrr[i:i + L]
+            occ = occurrences(sub)
+            j = next((x for x in occ if x % 3 == 0), occ[0])   # prefer an in-frame occurrence
+            rest = best(i + L)
+            if rest is None:
+                continue
+            (np_, nf), pcs = rest
+            cost = (np_ + 1, nf + (0 if (j % 3 == 0 and L % 3 == 0) else 1))
+            if result is None or cost < result[0]:
+                result = (cost, ((i, L, j),) + pcs)
+        return result
+
+    r = best(0)
+    if not r:
+        return None
+    return resolve_overlaps(list(r[1]), cds)
+
+
+def resolve_overlaps(pieces, cds):
+    """
+    If two pieces overlap in the CDS by d bases, those bases appear twice once the pieces
+    are put in CDS order. Usually this is only an ambiguous split point: the d bases at
+    the end of one piece also fit at the start of the piece that follows it in the LRR.
+    In that case move them to that next piece. Genuine duplications (the original
+    extraction really included the same bases twice) cannot be moved and are left alone.
+    pieces: list of (lrr_start, length, cds_start), in LRR order.
+    """
+    changed = True
+    while changed:
+        changed = False
+        for x in range(len(pieces)):
+            ix, Lx, jx = pieces[x]
+            for y in range(len(pieces)):
+                if x == y:
+                    continue
+                iy, Ly, jy = pieces[y]
+                d = (jx + Lx) - jy                      # X's end runs into Y's start
+                if not (jy > jx and 0 < d < Ly):
+                    continue
+                # option 1: give X's last d bases to the piece after X in the LRR
+                if x + 1 < len(pieces):
+                    iz, Lz, jz = pieces[x + 1]
+                    if jz - d >= 0 and cds[jz - d:jz] == cds[jx + Lx - d:jx + Lx]:
+                        pieces[x] = (ix, Lx - d, jx)
+                        pieces[x + 1] = (iz - d, Lz + d, jz - d)
+                        changed = True
+                        break
+                # option 2: give Y's first d bases to the piece before Y in the LRR
+                if y - 1 >= 0:
+                    iw, Lw, jw = pieces[y - 1]
+                    if cds[jw + Lw:jw + Lw + d] == cds[jy:jy + d]:
+                        pieces[y - 1] = (iw, Lw + d, jw)
+                        pieces[y] = (iy + d, Ly - d, jy + d)
+                        changed = True
+                        break
+            if changed:
+                break
+    return tuple(pieces)
+
+
+def main(cds_path, lrr_path, out_prefix):
+    cds = read_fasta(cds_path)
+    lrr = read_fasta(lrr_path)
+    cds_by_key = {key(k, 'CDS'): v for k, v in cds.items()}
+    lengths = {len(v) for v in lrr.values()}
+    report = []
+
+    if len(lengths) != 1:
+        report.append(f'WARNING: LRR records have different lengths: {sorted(lengths)}')
+
+    # 1. find the layout from an LRR/CDS pair that share exactly the same bases.
+    #    Pairs with the same bird+haplotype label are tried first, then same bird, then any.
+    #    A pair whose alleles differ would need tiny spurious pieces, so a layout is only
+    #    accepted if every piece is at least MIN_PIECE bp long.
+    MIN_PIECE = 9
+    def pair_rank(lk, ck):
+        a, b = key(lk, ''), key(ck, '')
+        return 0 if a == b else 1 if a.rsplit('_', 1)[0] == b.rsplit('_', 1)[0] else 2
+    pairs = sorted(((lk, ck) for lk in lrr for ck in cds), key=lambda p: pair_rank(*p))
+    layout = None
+    for lk, ck in pairs:
+        pieces = split_into_pieces(lrr[lk], cds[ck])
+        if pieces and min(L for _, L, _ in pieces) >= MIN_PIECE:
+            layout = (pieces, lk, ck)
+            break
+    if layout is None:
+        sys.exit('Could not map any LRR record onto any CDS record.')
+    pieces, lk, ck = layout
+
+    in_order = sorted(pieces, key=lambda p: p[2])
+    reversed_order = pieces == tuple(sorted(pieces, key=lambda p: -p[2]))
+    already_ok = pieces == tuple(in_order)
+    report.append(f'Layout taken from {lk} vs {ck}: {len(pieces)} pieces')
+    report.append('  piece  LRR pos      CDS pos     length  in-frame')
+    for n_, (i, L, j) in enumerate(pieces, 1):
+        report.append(f'  {n_:>5}  {i + 1:>4}-{i + L:<6}  {j + 1:>5}-{j + L:<6}  {L:>5}  '
+                      f'{"yes" if j % 3 == 0 and L % 3 == 0 else "NO (codon split)"}')
+    report.append('  Original order: ' + ('already correct' if already_ok else
+                  'fully reversed' if reversed_order else 'scrambled'))
+    cds_intervals = [(j, j + L) for _, L, j in in_order]
+    for (a1, b1), (a2, b2) in zip(cds_intervals, cds_intervals[1:]):
+        if a2 < b1:
+            report.append(f'  WARNING: pieces overlap in the CDS ({a1 + 1}-{b1} and {a2 + 1}-{b2}); '
+                          f'{b1 - a2} bp are present twice in the original LRR.')
+
+    # 2. reorder every record
+    out, reordered = [], {}
+    for name, seq in lrr.items():
+        if len(seq) != sum(L for _, L, _ in pieces):
+            out.append((name, seq))
+            continue
+        frag = {j: seq[i:i + L] for i, L, j in pieces}
+        reordered[name] = ''.join(frag[j] for _, _, j in in_order)
+        out.append((name, reordered[name].lower()))
+    rebuilt = {k: ''.join(v[a:b] for a, b in cds_intervals) for k, v in cds_by_key.items()}
+
+    # 3. check each bird: compare its pair of LRRs with its pair of CDS haplotypes
+    birds = {}
+    for name in lrr:
+        birds.setdefault(key(name, '').rsplit('_', 1)[0], []).append(name)
+    ok = swaps = mismatched = stopped = phased = 0
+    report.append('\nrecord\tlength\tstops\tmatches CDS\tstatus')
+    for bird, names in birds.items():
+        for name in names:
+            if name not in reordered:
+                report.append(f'{name}\t{len(lrr[name])}\t-\t-\tSKIPPED: unexpected length')
+                continue
+            new = reordered[name]
+            stops = translate(new).count('*')
+            stopped += bool(stops)
+            me = key(name, '')
+            own = sorted(k for k, v in rebuilt.items() if v == new and k.rsplit('_', 1)[0] == bird)
+            # the bird's LRR pair vs its CDS pair, ignoring labels
+            lrr_pair = sorted(reordered[n] for n in names if n in reordered)
+            cds_pair = sorted(v for k, v in rebuilt.items() if k.rsplit('_', 1)[0] == bird)
+            same_genotype = lrr_pair == cds_pair
+            if same_genotype and me in own:
+                status = 'OK'; ok += 1
+            elif same_genotype and own:
+                status = 'LABEL SWAP (matches the other haplotype of this bird)'; swaps += 1
+            elif not cds_pair:
+                status = 'no CDS for this bird'; mismatched += 1
+            elif len(lrr_pair) == 2 and len(cds_pair) == 2 and all(
+                    sorted((lrr_pair[0][i], lrr_pair[1][i])) == sorted((cds_pair[0][i], cds_pair[1][i]))
+                    for i in range(len(new))):
+                # same alleles at every site, but combined into haplotypes differently
+                status = ('PHASE DIFFERENCE: same genotype at every site, but the alleles are '
+                          'paired into haplotypes differently than in the CDS file')
+                phased += 1
+            else:
+                status = ('GENOTYPE MISMATCH: this bird\'s LRR pair differs from its CDS pair'
+                          + (' (this record matches ' + ', '.join(own) + ')' if own else ''))
+                mismatched += 1
+            report.append(f'{name}\t{len(new)}\t{stops}\t{", ".join(own) if own else "none of this bird"}\t{status}')
+
+    with open(f'{out_prefix}_LRR_ordered.fa', 'w') as f:
+        for name, s in out:
+            f.write(f'>{name}\n')
+            for i in range(0, len(s), 60):
+                f.write(s[i:i + 60] + '\n')
+
+    summary = (f'\nSUMMARY: {len(lrr)} LRR records | order was '
+               f'{"already correct" if already_ok else "reversed/scrambled, now fixed"} | '
+               f'{ok} match own CDS | {swaps} label swaps | {phased} phase differences | {mismatched} genotype mismatches | '
+               f'{stopped} with stop codons')
+    report.append(summary)
+    open(f'{out_prefix}_report.txt', 'w').write('\n'.join(report) + '\n')
+    print('\n'.join(report[:len(pieces) + 4]))
+    print(summary)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    main(*sys.argv[1:])
